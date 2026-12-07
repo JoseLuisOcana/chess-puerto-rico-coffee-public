@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""chess-browser-run - run a chess browser test (Playwright + the snap Chromium) so that it leaves no browser profile behind.
+BUTTON 292 (2026-12-07, owner: "Make our future chess browser tests clean up their own profiles").
+
+  chess-browser-run COMMAND [ARGS...]        e.g.  chess-browser-run node gametest.js game out.json
+  chess-browser-run --status                 lists the run folders: ACTIVE (its runner still runs) or LEFT OVER (never deleted here)
+
+WHY: Playwright makes each browser profile in the temp folder (os.tmpdir() = $TMPDIR, else /tmp) and deletes it when the browser
+closes. The snap Chromium has its OWN private /tmp (on the host: /tmp/snap-private-tmp/snap.chromium/tmp/), so the profile it really
+wrote stayed there for ever while Playwright deleted an empty folder in the host's /tmp: 62 profiles (141 MB) by 2026-12-07; their
+*.binarypb data files carry execute bits, and chkrootkit's "Linux.Xor.DDoS" test flags every executable file in /tmp (558 of the
+560 NEW findings in the Sun 2026-12-06 scan).
+
+WHAT IT DOES: makes ONE run folder /home/ADMIN/work/chess-browser-runs/run-<time>-<random>/ (mode 700, under the home folder, which
+the snap Chromium shares with the host), points TMPDIR, TMP and TEMP at <run>/tmp (so Playwright's profile and artifacts land there),
+sets NODE_PATH to lila's playwright-core when NODE_PATH is not set, and runs COMMAND in a session of its own. This runner is the
+"child subreaper" of everything COMMAND starts (prctl PR_SET_CHILD_SUBREAPER): a process whose parent ends - Playwright's detached
+Chromium, Chromium's crash handlers - is handed to this runner, not to init, so every process of the run stays in this runner's
+process tree. When COMMAND has ended - normally, by an error, a crash, Ctrl+C or any signal to this runner except kill -9 - it SIGKILLs
+whatever is left in that tree and nothing else (no name or path matching): the process groups of the sessions made inside the run
+(the command starts in a session of its own; a group signal also stops a process that is forking at that moment), and each live
+process of the tree through a pidfd, only after its start time was checked again (a PID reused in between is never hit; see
+stop_tree for why a group number cannot point outside the run). It stops only when the KERNEL says this runner has no
+child left (waitid -> ECHILD): with the subreaper set, a process of the run that is still alive is either a child of this runner or
+below a living one, so "no child" = "nothing of the run is left" (a process forked while /proc was being read is caught too).
+Then it deletes the run folder - the very folder it made: opened once right after it was made and kept open (symlinks never
+followed), device + inode checked, renamed (never replacing an existing entry) to
+.deleting-<name> and checked again, emptied through the opened folder, removed. A run folder that is missing, replaced, or that
+another process of the run still uses is NOT deleted.
+Exit code = the command's (128 + n for a signal n); 70 whenever the clean-up failed (a process of the run would not stop, or the
+folder is missing, replaced or could not be deleted - the message says CLEANUP FAILED, why, and the command's own exit status).
+The stop signals stay blocked in this runner from its first line to its exit and are only taken with sigtimedwait() (the pattern of
+BUTTON 173's test supervisor): a signal is passed on to the command's group as SIGINT (Ctrl+C) or SIGTERM, the command gets 10 s, then
+everything left in the tree is SIGKILLed. Only kill -9 of the runner itself can leave a run folder; it is under ~/work, not /tmp, so
+chkrootkit does not see it, and the next run names it (it never deletes another run's folder).
+KNOWN LIMIT: the snap Chromium still makes one EMPTY folder org.chromium.Chromium.chromium_chrome_url_fetcher_.<random> in its
+private /tmp per start (inside the snap, TMPDIR is not passed on). It holds no file, so chkrootkit does not flag it; this runner cannot
+reach that folder (the host path is root-only).
+Run it as the user who runs the tests (ADMIN), never as root.
+"""
+import ctypes, glob, os, pwd, select, signal, stat, subprocess, sys, tempfile, time
+
+SIGS = set(signal.valid_signals()) - {signal.SIGKILL, signal.SIGSTOP, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU, signal.SIGCONT,
+                                      signal.SIGCHLD, signal.SIGURG, signal.SIGWINCH}
+GRACE = 10                     # seconds the command gets after a signal before everything left is SIGKILLed
+STOP_SECS = 15                 # how long the SIGKILL loop keeps trying
+CLEANUP_RC = 70                # exit code when the command succeeded but the clean-up failed
+PR_SET_CHILD_SUBREAPER = 36
+PW_GLOB = "/opt/chess/lila-docker/repos/lila/node_modules/.pnpm/playwright-core@*/node_modules"
+
+
+def base_dir():
+    # test hook (BUTTON 292 tests only; never set it for a real test): another parent folder for the run folders
+    return os.environ.get("CHESS_BROWSER_RUN_TEST_BASE") or os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "work", "chess-browser-runs")
+
+
+def say(text):
+    """best effort and never waiting (a stalled stderr must not hold up the clean-up - BUTTON 173 7e R1)"""
+    try:
+        fd = sys.stderr.fileno()
+        if select.select([], [fd], [], 0)[1]:
+            os.write(fd, ("chess-browser-run: " + text + "\n").encode(errors="replace"))
+    except (OSError, ValueError):
+        pass
+
+
+def stat_fields(pid):
+    """the fields of /proc/<pid>/stat after the command name: [state, ppid, pgrp, session, ...]; starttime is index 19"""
+    with open(f"/proc/{pid}/stat", "rb") as fh:
+        st = fh.read()
+    return st[st.rindex(b")") + 2:].split()
+
+
+def proc_table():
+    """{pid: (ppid, starttime, state, pgrp, session)} of every process that can be read"""
+    t = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                f = stat_fields(d)
+                t[int(d)] = (int(f[1]), int(f[19]), f[0], int(f[2]), int(f[3]))
+            except (OSError, ValueError, IndexError):
+                continue
+    return t
+
+
+def tree_procs():
+    """[(pid, starttime, state, pgrp, session)] of every process below this runner, zombies included"""
+    t = proc_table()
+    kids = {}
+    for pid, v in t.items():
+        kids.setdefault(v[0], []).append(pid)
+    out, todo = [], list(kids.get(os.getpid(), []))
+    while todo:
+        p = todo.pop()
+        todo.extend(kids.get(p, []))
+        out.append((p,) + t[p][1:])
+    return out
+
+
+def live_tree():
+    """[(pid, starttime)] of every LIVE process below this runner"""
+    return [(p, s) for p, s, st, _g, _sid in tree_procs() if st not in (b"Z", b"X")]
+
+
+def kill_exact(pid, start):
+    """SIGKILL pid only while it is still the process that started at `start`: the pidfd pins the process, then its start time is
+    read again - a PID reused before the pidfd was opened has another start time; one that ended after it makes the send fail"""
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return
+    try:
+        if int(stat_fields(pid)[19]) == start:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+    except (OSError, ValueError, IndexError):
+        pass
+    finally:
+        os.close(fd)
+
+
+def reap(child):
+    """reap every child of this runner that has ended; the command itself through child.wait() (Popen keeps its exit status - it is
+    called only once the command is known to have ended, so it never blocks). Returns False when the KERNEL says this runner has no
+    child at all any more (ECHILD), True while it still has one."""
+    while True:
+        try:
+            r = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return False
+        if r is None:
+            return True
+        if child is not None and r.si_pid == child.pid:
+            child.wait()
+        else:
+            try:
+                os.waitpid(r.si_pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+
+
+def stop_tree(child):
+    """SIGKILL the run until the kernel says no child of this runner is left (reap() -> False). Each round: (1) SIGKILL every PROCESS
+    GROUP of the run - the group of any process in this tree whose session is not the runner's own: such a session was made inside the
+    run (the command starts in a new session), and every member of a session descends from its leader, so with the subreaper set every
+    member is in this tree - nothing outside the run is hit. A group signal also stops a process that forks at that very moment (the
+    kernel's fork/group-signal rule), which a kill per PID cannot do against a fast fork chain. A group's number cannot be handed to
+    anyone else while a member exists - e.g. a zombie child of this runner, which only this runner reaps, and it reaps only in step 3.
+    (2) SIGKILL every live process of the tree by pidfd (kill_exact). (3) reap.
+    Returns (True, []) when nothing of the run is left, else (False, pids still seen) after STOP_SECS."""
+    deadline = time.monotonic() + STOP_SECS
+    my_pgrp, my_sid = os.getpgrp(), os.getsid(0)
+    while True:
+        procs = tree_procs()
+        for g in {g for _p, _s, _st, g, sid in procs if sid != my_sid and g != my_pgrp and g > 1}:
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except OSError:
+                pass
+        for pid, start, st, _g, _sid in procs:
+            if st not in (b"Z", b"X"):
+                kill_exact(pid, start)
+        if not reap(child):
+            return True, []
+        if time.monotonic() > deadline:
+            return False, [p for p, _s in live_tree()]
+        time.sleep(0.05)
+
+
+def outside_mentions(run_dir):
+    """processes of our uid that are NOT in this run's tree but carry the run folder on their command line (reported, never killed)"""
+    key, me, uid = os.fsencode(run_dir + "/"), os.getpid(), os.getuid()
+    inside = {p for p, _s in live_tree()}
+    out = []
+    for d in os.listdir("/proc"):
+        if d.isdigit() and int(d) != me and int(d) not in inside:
+            try:
+                if os.stat(f"/proc/{d}").st_uid == uid and stat_fields(d)[0] != b"Z":
+                    with open(f"/proc/{d}/cmdline", "rb") as fh:
+                        if key in fh.read():
+                            out.append(int(d))
+            except (OSError, ValueError, IndexError):
+                continue
+    return out
+
+
+def remove_at(dirfd, name, errs):
+    """remove the entry `name` of the open folder dirfd and everything under it; a symlink is removed itself, never followed"""
+    try:
+        st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dirfd)
+            try:
+                for n in [e.name for e in os.scandir(fd)]:
+                    remove_at(fd, n, errs)
+            finally:
+                os.close(fd)
+            os.rmdir(name, dir_fd=dirfd)
+        else:
+            os.unlink(name, dir_fd=dirfd)
+    except OSError as e:
+        errs.append(f"{name}: {e.strerror}")
+
+
+def same(st, ident):
+    return (st.st_dev, st.st_ino) == ident
+
+
+RENAME_NOREPLACE = 1
+
+
+def rename_noreplace(dirfd, old, new):
+    """renameat2(..., RENAME_NOREPLACE): never replaces an existing entry (Codex 292-c 7)"""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(dirfd, os.fsencode(old), dirfd, os.fsencode(new), RENAME_NOREPLACE) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+
+
+def delete_run(base, bfd, name, rfd, base_id, run_id):
+    """delete the run folder only if base and the run folder are still the very ones made at the start: both were opened ONCE right
+    after the run folder was made (no symlink followed) and those open folders are used here (Codex 292-c 7). Check both by device +
+    inode; check that the name still leads to the opened run folder; rename it to .deleting-<name> without ever replacing an existing
+    entry, check that the renamed entry is still that folder; empty it through the opened folder; check once more; remove it.
+    [] = deleted, else the reasons (nothing of anyone else's is deleted; a missing folder is a failure too)"""
+    errs = []
+    try:
+        if not same(os.fstat(bfd), base_id) or not same(os.fstat(rfd), run_id):
+            return [f"{base} or its run folder is not the one this run made (replaced?) - nothing deleted"]
+        try:
+            st = os.stat(name, dir_fd=bfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return [f"{name} is gone - renamed or deleted by something else; nothing deleted here"]
+        if not same(st, run_id):
+            return [f"{name} is not the folder this run made (replaced?) - nothing deleted"]
+        trash = ".deleting-" + name
+        try:
+            rename_noreplace(bfd, name, trash)
+        except OSError as e:
+            return [f"{name} could not be renamed to {trash} ({e.strerror}) - nothing deleted"]
+        if not same(os.stat(trash, dir_fd=bfd, follow_symlinks=False), run_id):
+            return [f"{name} was replaced while it was being deleted; what was renamed is now {base}/{trash} - nothing deleted"]
+        for n in [e.name for e in os.scandir(rfd)]:
+            remove_at(rfd, n, errs)
+        if errs:
+            return errs + [f"the rest is left in {base}/{trash}"]
+        if not same(os.stat(trash, dir_fd=bfd, follow_symlinks=False), run_id):
+            return [f"{base}/{trash} was replaced before its removal - left as it is"]
+        os.rmdir(trash, dir_fd=bfd)
+    except OSError as e:
+        errs.append(f"{name}: {e.strerror}")
+    return errs
+
+
+def run_folders():
+    """[(path, 'ACTIVE pid N' | 'LEFT OVER' | 'LEFT OVER (clean-up failed)')] - ACTIVE = its runner (pid + start time in
+    <run>/.runner, read only from a regular file, never through a symlink) still runs and is not a zombie"""
+    b = base_dir()
+    out = []
+    if not os.path.isdir(b):
+        return out
+    for x in sorted(glob.glob(os.path.join(b, "run-*")) + glob.glob(os.path.join(b, ".deleting-run-*"))):
+        state = "LEFT OVER (clean-up failed)" if os.path.basename(x).startswith(".deleting-") else "LEFT OVER"
+        try:
+            dfd = os.open(x, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)     # a symlinked run folder is never followed (292-c 14)
+        except OSError:
+            out.append((x, "NOT A FOLDER (a symlink?) - look at it"))
+            continue
+        try:
+            fd = os.open(".runner", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("not a regular file")
+                pid, start = map(int, os.read(fd, 100).split())
+            finally:
+                os.close(fd)
+            f = stat_fields(pid)
+            if int(f[19]) == start and f[0] not in (b"Z", b"X"):
+                state = f"ACTIVE (runner pid {pid})"
+        except (OSError, ValueError, IndexError):
+            pass
+        finally:
+            os.close(dfd)
+        out.append((x, state))
+    return out
+
+
+def main():
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, SIGS)       # first: nothing can cut the set-up or the clean-up short
+    args = sys.argv[1:]
+    if os.getuid() == 0:
+        print("chess-browser-run: REFUSED - run it as the user who runs the tests (ADMIN), not as root", file=sys.stderr)
+        return 2
+    if args == ["--status"]:
+        l = run_folders()
+        print(f"{len(l)} run folder(s) in {base_dir()}" + "".join(f"\n  {s}: {x}" for x, s in l))
+        return 0
+    if not args or args[0].startswith("-"):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        print(f"chess-browser-run: REFUSED - prctl(PR_SET_CHILD_SUBREAPER) failed: {os.strerror(ctypes.get_errno())}", file=sys.stderr)
+        return 2
+    for x, s in run_folders():
+        if s.startswith("LEFT OVER"):
+            say(f"NOTE: {x} was left by an earlier runner ({s}; killed with kill -9?) - look, then delete it by hand")
+    base = base_dir()
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    b = os.stat(base, follow_symlinks=False)
+    if not stat.S_ISDIR(b.st_mode):
+        print(f"chess-browser-run: REFUSED - {base} is not a folder (a symlink?)", file=sys.stderr)
+        return 2
+    run_dir = tempfile.mkdtemp(prefix=time.strftime("run-%Y%m%dT%H%M%S-"), dir=base)
+    name = os.path.basename(run_dir)
+    r = os.stat(run_dir, follow_symlinks=False)
+    base_id, run_id = (b.st_dev, b.st_ino), (r.st_dev, r.st_ino)
+    # open both folders ONCE, now, and keep them open until the clean-up (Codex 292-c 7; os.open fds are not inherited by the command)
+    bfd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    rfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=bfd)
+    if not same(os.fstat(bfd), base_id) or not same(os.fstat(rfd), run_id):
+        print(f"chess-browser-run: REFUSED - {run_dir} changed while it was being made - nothing was run (look at it)", file=sys.stderr)
+        return 2
+    tmp = os.path.join(run_dir, "tmp")
+    child, rc, errs, got_sig = None, 1, [], None
+    try:
+        with open(os.path.join(run_dir, ".runner"), "w") as fh:
+            fh.write(f"{os.getpid()} {stat_fields(os.getpid())[19].decode()}\n")
+        os.mkdir(tmp, 0o700)
+        env = dict(os.environ, TMPDIR=tmp, TMP=tmp, TEMP=tmp, CHESS_BROWSER_RUN_DIR=run_dir)
+        if not env.get("NODE_PATH"):
+            pw = sorted(glob.glob(PW_GLOB))
+            if pw:
+                env["NODE_PATH"] = pw[-1]
+        try:
+            child = subprocess.Popen(args, env=env, start_new_session=True,
+                                     preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, old))
+        except OSError as e:
+            say(f"could not start {args[0]!r}: {e}")
+            rc = 127
+        grace_end = None
+        while child is not None and os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            got = signal.sigtimedwait(SIGS, 0.2)
+            if got is not None:
+                got_sig = got.si_signo
+                try:
+                    os.killpg(child.pid, signal.SIGINT if got.si_signo == signal.SIGINT else signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                if grace_end is None:
+                    grace_end = time.monotonic() + GRACE
+            if grace_end is not None and time.monotonic() > grace_end:
+                break
+    except Exception as e:                       # the runner's own error: still clean up, never hide it
+        say(f"runner error: {e!r}")
+        rc = 1
+    finally:
+        done, left = stop_tree(child)            # the command (if still running) + everything it started
+        if child is not None:
+            r = child.returncode                 # set by reap() once the command ended; None = it never ended
+            rc = 1 if r is None else (r if r >= 0 else 128 - r)
+        outside = outside_mentions(run_dir)
+        if done:
+            errs = delete_run(base, bfd, name, rfd, base_id, run_id)
+        else:
+            errs = [f"processes of this run still ran after {STOP_SECS} s of SIGKILL ({left or 'seen by the kernel only'}) - "
+                    f"run folder KEPT: {run_dir}"]
+        if outside:
+            say(f"WARNING: processes OUTSIDE this run name its folder (not stopped): {outside}")
+        if errs:
+            status = ("never ended" if child is not None and child.returncode is None else
+                      "did not start" if child is None else f"exit status {rc}")
+            say("CLEANUP FAILED: " + "; ".join(errs[:5] + ([f"... {len(errs) - 5} more"] if len(errs) > 5 else []))
+                + f" (the command's own result: {status})")
+            rc = CLEANUP_RC
+        else:
+            say(f"run folder deleted ({run_dir})" + (f"; stopped by signal {got_sig}" if got_sig else ""))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
