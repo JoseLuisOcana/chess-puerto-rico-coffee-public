@@ -12,7 +12,8 @@
 #   running) as one gzip archive: /var/backups/chess-mongo/chess-mongo-YYYYMMDD-HHMM.archive.gz (600). Written to a private
 #   dot-temp file first; only a dump that passed every check gets its real name. A failed one is kept as <name>.FAILED-<pid> (600).
 #   The check covers the chess database `lichess` (admin/config hold no chess data). Live counts are taken right after the dump.
-# - Deletes nothing except: dumps older than 14 days with EXACTLY this script's name pattern, only after a good dump (and not when
+# - Deletes nothing except: dumps older than 7 days (BUTTON 291, 2026-12-07, owner: "keep only the last 7"; was 14) with EXACTLY
+#   this script's name pattern, only after a good dump (and not when
 #   CHESS_MONGODUMP_NO_PRUNE=1, which the BUTTON 256 installer uses for its test dump). Throwaway containers remove themselves (--rm).
 # - One log line per run in /var/log/chess-mongodump.log: "OK <file> size=.. lichess_collections=.. verified=yes ..." or "FAIL <why>".
 #   The weekly health report and chess-search-rebuild.sh read the OK line - keep its first five fields exactly as they are.
@@ -34,7 +35,7 @@ DIR=/var/backups/chess-mongo
 LOG=/var/log/chess-mongodump.log
 LOCK=/run/lock/chess-mongodump.lock
 LIVE_CT=lila-docker-mongodb-1          # the live mongodb container: only dumped and counted, never written to
-KEEP_DAYS=14
+KEEP_DAYS=7                             # BUTTON 291: the dumps of the last 7 days (normally 7 nightly ones); was 14
 BREAK=""; LABELV=prod                   # the throwaway's label value: a run only ever cleans up throwaways of its own kind
 # @TEST-HOOKS@ (BUTTON 256 test builds insert their hooks on this line; the installed script has NONE)
 
