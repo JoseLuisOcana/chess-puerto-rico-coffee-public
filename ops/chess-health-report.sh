@@ -120,6 +120,11 @@
 #     disguised residential-proxy scraper on the chess video library (browser User-Agent, no Referer, never loads
 #     CSS/JS/images; robots.txt and fail2ban cannot stop it). Warns when any day is over 50,000, or when a day has no
 #     chess request logged at all. How an address is counted: section 10b.
+#   - CHESS USE THIS WEEK (added 2026-12-08, owner request; BUTTON 294): information only, never an attention item - new sign-ups,
+#     members signed in, games between people and against the computer (your games and the server's own checks not
+#     counted), and possible real visitors (ran the page in an ordinary browser over HTTP/2, no bot/tool name, no probe; not
+#     you, not this server) - an estimate; a part that could not be read completely says so. Last 7 full AST days. Details:
+#     section 10c.
 #
 # Usage: chess-health-report.sh [--dry-run] [--test] [--label TEXT]
 #   --dry-run     print the report, send nothing
@@ -1285,6 +1290,201 @@ if logged:
     out.append(f"7-day total {sum(counts.values()):,}; busiest {day_key[top]:%a %b %d} ({counts[top]:,}). Not blocked "
                f"(robots.txt and fail2ban cannot stop it); option kept in reserve: a shared rate limit for video pages "
                f"requested with neither a session cookie nor a Referer.")
+sections.append(out)
+
+# ---------------------------------------------------------------- 10c. chess use this week (added 2026-12-08, owner request; BUTTON 294)
+# Owner, 2026-12-08: "a small weekly count: new sign-ups, logins by real members, games between people, games against the computer, and
+# possible real visitors (not bots, not me)". Read-only: one mongosh query (counts + game ids; nothing written) and the chess access logs
+# (the same files as 10b). Never warns: information only (a lookup that fails is shown as "could not be read", not as an attention item).
+# Same window as 10b: the last 7 full AST days.
+#   - "you" = the site's admin accounts (a lila role with ADMIN in its name), and the owner's home addresses: the addresses those accounts
+#     logged in from (lila's security collection) plus OWNER_IPS in /root/security-hardening-20261008/healthcheck.sh (private, root
+#     only; read at run time, never printed). "own checks" = this server's addresses (PROBE_IP, loopback, private ranges).
+#   - New sign-ups: accounts created in the window (still open / closed since). Members signed in: real members (enabled, no BOT title,
+#     not the system account, not an admin) with a lila session used since the window's start (a sign-up's own first session not
+#     counted) + members seen signed in since then. lila keeps one session per device and refreshes its date when it is used, so this
+#     is signed-in ACTIVITY - lila does not record each password login (Codex 294-R3) - and it only keeps the LATEST use, so the count
+#     runs up to the report's run, today included: a member active this week who came back today still counts (Codex 294-R11).
+#   - Games (played here; imports not counted): against the computer = one player is the AI, or a BOT-title account plays (shown);
+#     between people = neither. "with moves" = 2+ half-moves PLAYED (moves minus the starting position's ply) and not aborted. A game
+#     whose page was opened from your or this server's addresses in the window (game id in the access log) is counted as yours / an own
+#     check, not in the totals; when an access log or your addresses could not be read, the game lines say "incomplete".
+#   - Possible real visitors: an address + browser name that, in the window, used an ordinary browser User-Agent (no bot/tool name),
+#     opened at least one page and ran it (a script loaded with success, the live connection opened or a form sent with success), spoke
+#     HTTP/2 (almost every real browser here does; the contact-form spam robots use HTTP/1.0 or 1.1), never asked for an attack/probe
+#     address, and is not you or an own check. Look-alike groups are NOT counted but shown: one exact browser name on 10+ such addresses
+#     in the week (Dec 2026: one Linux Chrome name on ~200 addresses, each on one day, all "from Google" to deep opening pages = a bot
+#     network). An ESTIMATE: a log cannot prove a person, a bot can run JavaScript, a person who only read a static page is not counted,
+#     and if the site grows, real visitors on a common browser version can reach 10 addresses and be left out (the line says how many).
+#     NOT counted at all ("could not be read") when an access-log file in the window failed to read, a day of the window has no chess
+#     request logged, or your addresses could not be read - a partial count must not look like a complete one (Codex 294-R1/R2/R5).
+#     Test hooks (with --dry-run only): CHESS_HR_TEST_USE_JSON = a file with the query's JSON answer (instead of MongoDB);
+#     CHESS_HR_TEST_OWNER_IPS = space-separated addresses in place of healthcheck.sh's OWNER_IPS. Logs: CHESS_HR_TEST_CHESS_ACCESS_GLOB (10b).
+USE_START, USE_END = days[0], day_end
+USE_JS = r"""
+var S = new Date(%d), E = new Date(%d), T = 60000, out = {};
+var admins = db.user4.find({roles: /ADMIN/}, {_id: 1}).maxTimeMS(T).toArray().map(function (u) { return u._id; });
+var notReal = Object.create(null), isAdmin = Object.create(null), bots = Object.create(null);
+admins.forEach(function (u) { notReal[u] = 1; isAdmin[u] = 1; }); notReal['lichess'] = 1;
+db.user4.find({$or: [{enabled: false}, {title: 'BOT'}]}, {_id: 1, title: 1}).maxTimeMS(T).forEach(function (u) {
+  notReal[u._id] = 1; if (u.title === 'BOT') bots[u._id] = 1; });
+out.signups = db.user4.countDocuments({createdAt: {$gte: S, $lt: E}, _id: {$ne: 'lichess'}}, {maxTimeMS: T});
+out.signupsOpen = db.user4.countDocuments({createdAt: {$gte: S, $lt: E}, _id: {$ne: 'lichess'}, enabled: true}, {maxTimeMS: T});
+var lg = Object.create(null);
+db.security.find({date: {$gte: S}, signup: {$ne: true}}, {user: 1}).maxTimeMS(T).forEach(function (s) {
+  if (typeof s.user === 'string' && notReal[s.user] !== 1) { lg[s.user] = 1; } });
+out.sessionMembers = Object.keys(lg).length;
+out.seenMembers = db.user4.find({seenAt: {$gte: S}}, {_id: 1}).maxTimeMS(T).toArray()
+  .filter(function (u) { return notReal[u._id] !== 1; }).length;
+out.adminIps = db.security.distinct('ip', {user: {$in: admins}}, {maxTimeMS: T});
+out.games = db.game5.find({ca: {$gte: S, $lt: E}, so: {$nin: [7, 9]}}, {us: 1, 'p0.ai': 1, 'p1.ai': 1, t: 1, st: 1, s: 1})
+  .maxTimeMS(T).toArray().map(function (g) {
+  var us = (g.us || []).filter(function (u) { return typeof u === 'string' && u; });
+  return {id: g._id, ai: !!((g.p0 && g.p0.ai) || (g.p1 && g.p1.ai)), bot: us.some(function (u) { return bots[u] === 1; }),
+          moves: ((g.t || 0) - (g.st || 0)) >= 2 && g.s !== 25 && g.s !== 37,
+          admin: us.some(function (u) { return isAdmin[u] === 1; }), member: us.some(function (u) { return notReal[u] !== 1; }),
+          n: us.length}; });
+print(JSON.stringify(out));
+"""
+out = [f"CHESS USE THIS WEEK ({USE_START:%a %b %d} - {(USE_END - dt.timedelta(days=1)):%a %b %d}; information only; you = the admin "
+       f"account and your home addresses)"]
+use = None
+try:
+    if "CHESS_HR_TEST_USE_JSON" in os.environ:
+        with open(os.environ["CHESS_HR_TEST_USE_JSON"]) as f:
+            use = json.load(f)
+    else:   # timeout INSIDE the container too: killing the docker client does not stop mongosh there (Codex 294-R4)
+        r = subprocess.run(["docker", "exec", "lila-docker-mongodb-1", "timeout", "-k", "5", "100", "mongosh", "--quiet", "lichess",
+                            "--eval", USE_JS % (int(USE_START.timestamp() * 1000), int(USE_END.timestamp() * 1000))],
+                           capture_output=True, text=True, timeout=120)
+        use = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else None
+except Exception:
+    use = None
+if not isinstance(use, dict) or not isinstance(use.get("games"), list) or not isinstance(use.get("adminIps"), list):
+    use = None
+# your addresses (never printed): healthcheck.sh OWNER_IPS + the admin accounts' login addresses. Both must be readable, or the
+# visitor count is not shown (it could include you) - Codex 294-R5.
+you_ips, you_why = set(), []
+if "CHESS_HR_TEST_OWNER_IPS" in os.environ:
+    you_ips.update(os.environ["CHESS_HR_TEST_OWNER_IPS"].split())
+else:
+    found = False
+    try:
+        with open("/root/security-hardening-20261008/healthcheck.sh") as f:
+            for l in f:
+                if l.startswith("OWNER_IPS="):
+                    found = True
+                    you_ips.update(l.split("=", 1)[1].strip().strip('"').split())
+    except Exception:
+        found = False
+    if not found:
+        you_why.append("your home addresses (OWNER_IPS) could not be read")
+if use is not None:
+    you_ips.update(i for i in use["adminIps"] if isinstance(i, str))
+else:
+    you_why.append("the admin account's login addresses could not be read (MongoDB)")
+USE_ACCESS_RE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+) (HTTP/[0-9.]+)" (\d{3}) \S+ "[^"]*" "([^"]*)"')
+USE_BROWSER_RE = re.compile(r"^Mozilla/5\.0 \([^)]+\) (?:AppleWebKit/[0-9.]+ \(KHTML, like Gecko\)|Gecko/)")
+USE_NOT_PERSON_RE = re.compile(r"bot|crawl|spider|slurp|fetch|preview|scan|monitor|python|curl|wget|headless|http|lightpanda|"
+                               r"phantom|selenium|puppeteer|playwright|lighthouse|externalhit|selftest", re.I)
+USE_PROBE_RE = re.compile(r"\.(?:php[0-9]?|asp|aspx|jsp|cgi|env)(?:[/?;]|$)|/wp-|/\.(?!well-known/)|%2e|\.\./|/cgi-bin/|"
+                          r"union(?:\s|\+|%20)+select|/etc/passwd", re.I)
+USE_SCRIPT_RE = re.compile(r"\.m?js$")
+USE_STATIC_RE = re.compile(r"\.(?:css|m?js|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|txt|xml|json|webmanifest)$", re.I)
+USE_GAME_RE = re.compile(r"^/([A-Za-z0-9]{8})(?:[A-Za-z0-9]{4})?(?:/|\?|$)")
+use_pairs = {}                 # (ip, ua) -> [script/socket/form, probe, http1 non-socket, pages, day bit mask]; browser names only
+use_day_bit = {k: 1 << i for i, k in enumerate(day_key)}
+use_day_lines = dict.fromkeys(day_key, 0)
+own_games, you_games = set(), set()
+lines_in = log_files = log_fail = 0
+for p in files:                # the same access-log files as 10b
+    try:
+        if os.path.getmtime(p) < USE_START.timestamp():
+            continue
+    except Exception:          # vanished since the glob (moved by the daily log rotation): its lines are not read
+        log_files += 1; log_fail += 1
+        continue
+    log_files += 1
+    try:                       # ANY failure (a truncated .gz raises EOFError, not OSError) is counted, never raised (Codex 294-R2)
+        op = gzip.open if p.endswith(".gz") else open
+        with op(p, "rt", errors="replace") as f:
+            for line in f:
+                m = USE_ACCESS_RE.match(line)
+                if not m or m.group(2)[:11] not in day_key:
+                    continue
+                lines_in += 1
+                ip, ts, meth, target, proto, status, ua = m.groups()
+                use_day_lines[ts[:11]] += 1
+                path = target.split("?", 1)[0]
+                try:
+                    a = ipaddress.ip_address(ip)
+                except ValueError:
+                    continue
+                gm = USE_GAME_RE.match(path)
+                if ip == PROBE_IP or a.is_private or a.is_loopback:
+                    if gm:
+                        own_games.add(gm.group(1))
+                    continue
+                if ip in you_ips:
+                    if gm:
+                        you_games.add(gm.group(1))
+                    continue
+                if not USE_BROWSER_RE.match(ua) or USE_NOT_PERSON_RE.search(ua):
+                    continue               # names itself a bot / tool / headless browser: never a possible person
+                s = use_pairs.get((ip, ua))
+                if s is None:
+                    s = use_pairs[(ip, ua)] = [0, 0, 0, 0, 0]
+                sock = status == "101"
+                good = status[0] in "23"   # a script / form counts only when it SUCCEEDED (Codex 294-R8)
+                s[0] += sock or (good and (meth == "POST" or bool(USE_SCRIPT_RE.search(path))))
+                s[1] += bool(USE_PROBE_RE.search(target))
+                s[2] += (not sock) and proto != "HTTP/2.0"
+                if (meth == "GET" and not sock and good and not path.startswith(("/assets/", "/prcoffee/"))
+                        and not USE_STATIC_RE.search(path)):
+                    s[3] += 1
+                s[4] |= use_day_bit[ts[:11]]
+    except Exception:
+        log_fail += 1
+log_why = []
+if log_fail:
+    log_why.append(f"{log_fail} of {log_files} access-log file(s) in the window could not be read")
+no_day = [d for d in day_key if not use_day_lines[d]]
+if not lines_in:
+    log_why.append("no chess request logged in the window - access log missing or unreadable")
+elif no_day:
+    log_why.append("no chess request logged on " + ", ".join(f"{day_key[d]:%a %b %d}" for d in no_day))
+ran_pairs = [(k[1], s) for k, s in use_pairs.items() if s[0] and s[3] and not s[1] and not s[2]]
+use_ua_n = {}
+for ua_, s in ran_pairs:
+    use_ua_n[ua_] = use_ua_n.get(ua_, 0) + 1
+real = [s for ua_, s in ran_pairs if use_ua_n[ua_] < 10]
+groups = sorted(n for n in use_ua_n.values() if n >= 10)
+if use is None:
+    out.append("accounts and games: could not be read from MongoDB (the query failed) - nothing counted")
+else:
+    out.append(f"new sign-ups: {use.get('signups', 0)} ({use.get('signupsOpen', 0)} still open)")
+    out.append(f"members signed in: {use.get('sessionMembers', 0)} member(s) used a lila session since {USE_START:%a %b %d} (today "
+               f"included), {use.get('seenMembers', 0)} seen signed in (lila keeps only a session's latest use, so the count cannot stop "
+               f"at the week's end; signed-in activity, not a count of password logins)")
+    sep = "; ".join(log_why + you_why)
+    sep = f" (incomplete - {sep}; such games could not be read as yours / own checks)" if sep else ""
+    for label, want_comp in (("games between people", False), ("games against the computer", True)):
+        gs = [g for g in use["games"] if isinstance(g, dict) and bool(g.get("ai") or g.get("bot")) == want_comp]
+        mine = [g for g in gs if g.get("admin") or g.get("id") in you_games]
+        own = [g for g in gs if g not in mine and g.get("id") in own_games]
+        rest = [g for g in gs if g not in mine and g not in own]
+        nbot = sum(1 for g in rest if g.get("bot") and not g.get("ai"))
+        out.append(f"{label}: {len(rest)} ({sum(1 for g in rest if g.get('moves'))} with moves; "
+                   f"{sum(1 for g in rest if g.get('member'))} with a member, {sum(1 for g in rest if not g.get('n'))} anonymous"
+                   f"{f'; {nbot} against a BOT account' if nbot else ''}) - not counted: {len(mine)} yours, {len(own)} own checks{sep}")
+if log_why or you_why:
+    out.append("possible real visitors: could not be read (" + "; ".join(log_why + you_why) + ") - nothing counted")
+else:
+    multi = sum(1 for s in real if s[3] >= 2 or bin(s[4]).count("1") >= 2)
+    out.append(f"possible real visitors: {len(real)} (address + browser; {multi} of them opened 2+ pages or came on 2+ days) - "
+               f"an estimate (see the header); not counted: {sum(groups)} in {len(groups)} look-alike group(s) (one browser name on 10+ "
+               f"addresses). For scale: {lines_in:,} chess requests in the window; {len(use_pairs):,} address + browser pairs used an "
+               f"ordinary browser name, nearly all bots that never ran the page")
 sections.append(out)
 
 # ---------------------------------------------------------------- 11-13. (public copy: the checks of other sites on this server are omitted)
